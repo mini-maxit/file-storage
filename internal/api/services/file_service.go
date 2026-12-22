@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/mini-maxit/file-storage/internal/config"
@@ -13,8 +14,10 @@ import (
 )
 
 type FileService struct {
+	mu               sync.RWMutex // guards buckets, their Objects, and changes to the files behind them
 	buckets          map[string]*entities.Bucket
 	BucketsDirectory string
+	uploadsDirectory string // unfinished uploads; outside BucketsDirectory so the startup scan never indexes them
 }
 
 func NewFileService(cfg *config.Config) *FileService {
@@ -31,6 +34,15 @@ func NewFileService(cfg *config.Config) *FileService {
 		if err != nil {
 			panic("failed to create /buckets directory: " + err.Error())
 		}
+	}
+
+	// Leftovers here belong to uploads that a previous process never finished.
+	uploadsDir := filepath.Join(rootDir, ".uploads")
+	if err := os.RemoveAll(uploadsDir); err != nil {
+		panic("failed to clear uploads directory: " + err.Error())
+	}
+	if err := os.MkdirAll(uploadsDir, 0755); err != nil {
+		panic("failed to create uploads directory: " + err.Error())
 	}
 
 	// Scan the /buckets directory for folders
@@ -61,6 +73,7 @@ func NewFileService(cfg *config.Config) *FileService {
 	return &FileService{
 		buckets:          buckets,
 		BucketsDirectory: bucketsDir,
+		uploadsDirectory: uploadsDir,
 	}
 }
 
@@ -108,16 +121,50 @@ func loadBucketObjects(bucketPath string) (map[string]entities.Object, int, int)
 	return objects, numberOfObjects, totalSize
 }
 
-// GetBucket retrieves a bucket by name, returning a pointer.
+// GetBucket returns a copy of the bucket's metadata, without the objects.
 func (fs *FileService) GetBucket(bucketName string) (*entities.Bucket, error) {
-	if bucket, ok := fs.buckets[bucketName]; ok {
-		return bucket, nil
+	fs.mu.RLock()
+	defer fs.mu.RUnlock()
+
+	bucket, ok := fs.buckets[bucketName]
+	if !ok {
+		return nil, errors.New("bucket not found")
 	}
-	return nil, errors.New("bucket not found")
+	return bucketMetadata(bucket), nil
+}
+
+// ListObjects returns the bucket's objects whose keys start with prefix.
+func (fs *FileService) ListObjects(bucketName, prefix string) ([]entities.Object, error) {
+	fs.mu.RLock()
+	defer fs.mu.RUnlock()
+
+	bucket, ok := fs.buckets[bucketName]
+	if !ok {
+		return nil, errors.New("bucket not found")
+	}
+	var objects []entities.Object
+	for key, obj := range bucket.Objects {
+		if strings.HasPrefix(key, prefix) {
+			objects = append(objects, obj)
+		}
+	}
+	return objects, nil
+}
+
+func bucketMetadata(bucket *entities.Bucket) *entities.Bucket {
+	return &entities.Bucket{
+		Name:            bucket.Name,
+		CreationDate:    bucket.CreationDate,
+		NumberOfObjects: bucket.NumberOfObjects,
+		Size:            bucket.Size,
+	}
 }
 
 // CreateBucket creates a new bucket.
 func (fs *FileService) CreateBucket(bucket entities.Bucket) error {
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+
 	if _, exists := fs.buckets[bucket.Name]; exists {
 		return errors.New("bucket already exists")
 	}
@@ -141,23 +188,26 @@ func (fs *FileService) CreateBucket(bucket entities.Bucket) error {
 
 // GetAllBucketsMetadata retrieves all buckets' metadata (without the objects).
 func (fs *FileService) GetAllBucketsMetadata() []*entities.Bucket {
+	fs.mu.RLock()
+	defer fs.mu.RUnlock()
+
 	bucketList := make([]*entities.Bucket, 0, len(fs.buckets))
 	for _, bucket := range fs.buckets {
-		// Create a shallow copy of bucket metadata without the objects.
-		metadata := entities.Bucket{
-			Name:            bucket.Name,
-			CreationDate:    bucket.CreationDate,
-			NumberOfObjects: bucket.NumberOfObjects,
-			Size:            bucket.Size,
-			// Omit the Objects field.
-		}
-		bucketList = append(bucketList, &metadata)
+		bucketList = append(bucketList, bucketMetadata(bucket))
 	}
 	return bucketList
 }
 
-// DeleteBucket deletes a bucket.
+// DeleteBucket deletes an empty bucket.
 func (fs *FileService) DeleteBucket(bucketName string) error {
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+
+	// Checked under the lock: an upload may have finished since the caller looked.
+	if bucket, ok := fs.buckets[bucketName]; ok && len(bucket.Objects) > 0 {
+		return errors.New("bucket is not empty")
+	}
+
 	// Delete the bucket directory from the file system.
 	bucketPath := filepath.Join(fs.BucketsDirectory, bucketName)
 	if err := os.RemoveAll(bucketPath); err != nil {
@@ -169,8 +219,18 @@ func (fs *FileService) DeleteBucket(bucketName string) error {
 	return nil
 }
 
-// AddOrUpdateObject adds or updates (if exists) an object in a bucket.
+// AddOrUpdateObject adds or updates (if exists) an object in a bucket. The upload is written to a temporary file
+// first, so readers see the old or the new content and a failed upload leaves the old object in place.
 func (fs *FileService) AddOrUpdateObject(bucketName string, objectKey string, file io.Reader) error {
+	tempPath, err := fs.writeUpload(file)
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tempPath) // a no-op once the file is renamed
+
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+
 	bucket, ok := fs.buckets[bucketName]
 	if !ok {
 		return errors.New("bucket not found")
@@ -178,25 +238,11 @@ func (fs *FileService) AddOrUpdateObject(bucketName string, objectKey string, fi
 
 	// Create the directory for the object if it doesn't exist.
 	objectPath := filepath.Join(fs.BucketsDirectory, bucketName, objectKey)
-	objectDir := filepath.Dir(objectPath)
-	if err := os.MkdirAll(objectDir, 0755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(objectPath), 0755); err != nil {
 		return errors.New("failed to create object directory: " + err.Error())
 	}
-
-	// Open the destination file for writing (replace if it exists).
-	destFile, err := os.Create(objectPath)
-	if err != nil {
-		return errors.New("failed to create object file: " + err.Error())
-	}
-	defer func() {
-		if err := destFile.Close(); err != nil {
-			panic("failed to close object file: " + err.Error())
-		}
-	}()
-
-	// Copy the uploaded file to the destination file.
-	if _, err := io.Copy(destFile, file); err != nil {
-		return errors.New("failed to copy object file: " + err.Error())
+	if err := os.Rename(tempPath, objectPath); err != nil {
+		return errors.New("failed to store object file: " + err.Error())
 	}
 
 	// Get file info.
@@ -228,8 +274,26 @@ func (fs *FileService) AddOrUpdateObject(bucketName string, objectKey string, fi
 	return nil
 }
 
+// writeUpload copies file to a temporary file on the same volume as the buckets and returns its path.
+func (fs *FileService) writeUpload(file io.Reader) (string, error) {
+	tempFile, err := os.CreateTemp(fs.uploadsDirectory, "upload-*")
+	if err != nil {
+		return "", errors.New("failed to create temporary file: " + err.Error())
+	}
+	_, err = io.Copy(tempFile, file)
+	err = errors.Join(err, tempFile.Chmod(0644), tempFile.Close())
+	if err != nil {
+		_ = os.Remove(tempFile.Name())
+		return "", errors.New("failed to write object file: " + err.Error())
+	}
+	return tempFile.Name(), nil
+}
+
 // GetObject retrieves the object's metadata from the in-memory map.
 func (fs *FileService) GetObject(bucketName, objectKey string) (*entities.Object, error) {
+	fs.mu.RLock()
+	defer fs.mu.RUnlock()
+
 	bucket, ok := fs.buckets[bucketName]
 	if !ok {
 		return nil, errors.New("bucket not found")
@@ -262,6 +326,9 @@ func (fs *FileService) GetObjectFilePath(bucketName, objectKey string) (string, 
 
 // RemoveObject deletes an object file from disk and updates in-memory metadata.
 func (fs *FileService) RemoveObject(bucketName, objectKey string) error {
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+
 	bucket, ok := fs.buckets[bucketName]
 	if !ok {
 		return errors.New("bucket not found")
@@ -287,6 +354,9 @@ func (fs *FileService) RemoveObject(bucketName, objectKey string) error {
 
 // RemoveObjects deletes all objects in the specified bucket whose keys start with the given prefix.
 func (fs *FileService) RemoveObjects(bucketName, prefix string) ([]entities.Object, error) {
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+
 	bucket, ok := fs.buckets[bucketName]
 	if !ok {
 		return nil, errors.New("bucket not found")

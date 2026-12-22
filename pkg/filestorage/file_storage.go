@@ -641,6 +641,8 @@ func (fs *fileStorage) UploadFile(bucketName string, objectKey string, file *os.
 		}
 	}
 
+	defer resp.Body.Close()
+
 	if resp.StatusCode != http.StatusOK {
 		slog.Error("Failed to upload file", "status", resp.Status)
 		msg, err := io.ReadAll(resp.Body)
