@@ -105,7 +105,12 @@ func getBucketHandler(fs *services.FileService, w http.ResponseWriter, r *http.R
 	prefix := query.Get("prefix")
 
 	if listObjects {
-		filteredObjects := filterObjects(bucket.Objects, prefix)
+		filteredObjects, err := fs.ListObjects(bucketName, prefix)
+		if err != nil {
+			log.Warnf("Bucket %s not found", bucketName)
+			http.Error(w, "Bucket not found", http.StatusNotFound)
+			return
+		}
 		response := struct {
 			Name            string            `json:"name"`
 			CreationDate    time.Time         `json:"creationDate"`
@@ -566,15 +571,4 @@ func NewInternalServer(fs *services.FileService, signer *urlsigner.URLSigner, ma
 		mux:    loggedMux,
 		logger: appLog,
 	}
-}
-
-// filterObjects filters objects based on the prefix.
-func filterObjects(objects map[string]entities.Object, prefix string) []entities.Object {
-	var filtered []entities.Object
-	for _, obj := range objects {
-		if prefix == "" || strings.HasPrefix(obj.Key, prefix) {
-			filtered = append(filtered, obj)
-		}
-	}
-	return filtered
 }
